@@ -226,6 +226,7 @@ import com.codex.remote.domain.remoteImageReferences
 import com.codex.remote.domain.replaceComposerTrigger
 import com.codex.remote.domain.rewriteRemoteImageSources
 import com.codex.remote.ui.layout.hasPermanentSidebar
+import com.codex.remote.ui.layout.ResponsiveLayoutMode
 import com.codex.remote.ui.layout.responsiveLayoutMode
 import com.codex.remote.ui.layout.sidebarWidth
 import com.codex.remote.ui.theme.LocalConversationFontScale
@@ -344,6 +345,7 @@ fun WorkspaceScreen(
     onCommitChanges: (String) -> Unit = {},
     onInboundShareConsumed: (String) -> Unit = {},
     onDiscardPendingSubmission: () -> Unit = {},
+    padDock: (@Composable (AppUiState) -> Unit)? = null,
 ) {
     val drawerState = androidx.compose.material3.rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -386,6 +388,9 @@ fun WorkspaceScreen(
         },
     ) {
         val layoutMode = responsiveLayoutMode(maxWidth)
+        val showPadDock = layoutMode == ResponsiveLayoutMode.EXPANDED &&
+            maxWidth >= 1100.dp &&
+            padDock != null
         if (layoutMode.hasPermanentSidebar) {
             Row(Modifier.fillMaxSize()) {
                 ProvideFontScale(
@@ -472,6 +477,12 @@ fun WorkspaceScreen(
                     onFetchRemoteAsset = onFetchRemoteAsset,
                     modifier = Modifier.weight(1f),
                 )
+                if (showPadDock) {
+                    HorizontalDivider(Modifier.fillMaxHeight().width(1.dp))
+                    Box(Modifier.width(320.dp).fillMaxHeight()) {
+                        padDock(state)
+                    }
+                }
             }
         } else {
             ModalNavigationDrawer(

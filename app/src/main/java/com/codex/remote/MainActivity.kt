@@ -15,6 +15,7 @@ import com.codex.remote.ui.CodexRemoteApp
 
 class MainActivity : ComponentActivity() {
     private val appViewModel: AppViewModel by viewModels()
+    private val padExtension: PadExtension? by lazy(::loadPadExtension)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -22,7 +23,7 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermission()
         enableEdgeToEdge()
         setContent {
-            CodexRemoteApp(appViewModel)
+            CodexRemoteApp(appViewModel, padExtension)
         }
     }
 
@@ -92,6 +93,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         return values.distinct()
+    }
+
+    private fun loadPadExtension(): PadExtension? {
+        if (!BuildConfig.PAD_EDITION) return null
+        return runCatching {
+            Class.forName("com.codex.remote.pad.PadExtensionImpl")
+                .getDeclaredConstructor()
+                .newInstance() as PadExtension
+        }.getOrNull()
     }
 
     private companion object {

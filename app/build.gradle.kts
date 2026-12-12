@@ -60,6 +60,24 @@ android {
         }
     }
 
+    flavorDimensions += "edition"
+    productFlavors {
+        create("phone") {
+            dimension = "edition"
+            applicationId = "com.codex.remote"
+            versionCode = 32
+            versionName = "0.5.2"
+            buildConfigField("boolean", "PAD_EDITION", "false")
+        }
+        create("pad") {
+            dimension = "edition"
+            applicationId = "com.codex.remote.pad"
+            versionCode = 60
+            versionName = "0.6.0-pad"
+            buildConfigField("boolean", "PAD_EDITION", "true")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

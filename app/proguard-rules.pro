@@ -9,3 +9,4 @@
 -dontwarn org.ietf.jgss.GSSName
 -dontwarn org.ietf.jgss.MessageProp
 -dontwarn org.ietf.jgss.Oid
+-keep class com.codex.remote.pad.PadExtensionImpl { <init>(); }

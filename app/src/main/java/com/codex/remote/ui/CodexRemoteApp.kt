@@ -8,6 +8,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.codex.remote.AppViewModel
+import com.codex.remote.PadExtension
+import com.codex.remote.domain.AppUiState
 import com.codex.remote.i18n.ProvideAppLanguage
 import com.codex.remote.ui.screens.ConnectionsScreen
 import com.codex.remote.ui.screens.OnboardingScreen
@@ -21,8 +23,14 @@ import com.codex.remote.ui.theme.ProvideFontScale
 import kotlinx.coroutines.delay
 
 @Composable
-fun CodexRemoteApp(viewModel: AppViewModel) {
+fun CodexRemoteApp(
+    viewModel: AppViewModel,
+    padExtension: PadExtension? = null,
+) {
     val state by viewModel.state.collectAsState()
+    val padDock: (@Composable (AppUiState) -> Unit)? = padExtension?.let { extension ->
+        { appState -> extension.WorkspaceDock(viewModel, appState) }
+    }
     val showConnections = state.showConnections || (state.activeConnection == null && !state.showSettings)
     var splashMinimumElapsed by remember { mutableStateOf(false) }
     LaunchedEffect(state.startupAttempt) {
@@ -188,6 +196,7 @@ fun CodexRemoteApp(viewModel: AppViewModel) {
             onCommitChanges = viewModel::commitChanges,
             onInboundShareConsumed = viewModel::consumeInboundShare,
             onDiscardPendingSubmission = viewModel::discardPendingComposerSubmission,
+            padDock = padDock,
         )
             }
             }
