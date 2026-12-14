@@ -28,8 +28,8 @@ fun CodexRemoteApp(
     padExtension: PadExtension? = null,
 ) {
     val state by viewModel.state.collectAsState()
-    val padDock: (@Composable (AppUiState) -> Unit)? = padExtension?.let { extension ->
-        { appState -> extension.WorkspaceDock(viewModel, appState) }
+    val padDock: (@Composable (AppUiState, () -> Unit) -> Unit)? = padExtension?.let { extension ->
+        { appState, onCollapse -> extension.WorkspaceDock(viewModel, appState, onCollapse) }
     }
     val showConnections = state.showConnections || (state.activeConnection == null && !state.showSettings)
     var splashMinimumElapsed by remember { mutableStateOf(false) }

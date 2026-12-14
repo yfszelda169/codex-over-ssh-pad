@@ -129,6 +129,30 @@ class ThreadListPaginationTest {
     }
 
     @Test
+    fun sideChatUsesEphemeralThreadFields() {
+        val start = CodexRpcClient.threadStartParams(
+            cwd = "/workspace/repo",
+            model = "gpt-5.6-sol",
+            approvalPolicy = "on-request",
+            ephemeral = true,
+        )
+        val fork = CodexRpcClient.threadForkParams(
+            threadId = "thread-1",
+            cwd = "/workspace/repo",
+            model = "gpt-5.6-sol",
+            approvalPolicy = "on-request",
+            ephemeral = true,
+            excludeTurns = true,
+            experimentalPredictionMode = true,
+        )
+
+        assertTrue(start.getValue("ephemeral").jsonPrimitive.content.toBoolean())
+        assertTrue(fork.getValue("ephemeral").jsonPrimitive.content.toBoolean())
+        assertTrue(fork.getValue("excludeTurns").jsonPrimitive.content.toBoolean())
+        assertTrue(fork.getValue("experimentalPredictionMode").jsonPrimitive.content.toBoolean())
+    }
+
+    @Test
     fun composerCatalogParamsStayScopedToRemoteProjects() {
         val skills = CodexRpcClient.skillsListParams(listOf("/srv/a", "/srv/a", "/srv/b"), forceReload = true)
         val plugins = CodexRpcClient.pluginInstalledParams(listOf("/srv/a", "/srv/b"))

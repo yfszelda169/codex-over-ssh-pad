@@ -29,6 +29,7 @@ import com.codex.remote.domain.AppUiState
 import com.codex.remote.domain.AppFontSettings
 import com.codex.remote.domain.AppThemeMode
 import com.codex.remote.domain.ApprovalKind
+import com.codex.remote.domain.BackgroundThreadState
 import com.codex.remote.domain.ConnectionDraft
 import com.codex.remote.domain.ConnectionStatus
 import com.codex.remote.domain.CustomDataSaverSettings
@@ -53,6 +54,7 @@ import com.codex.remote.domain.RemotePlatform
 import com.codex.remote.domain.RemotePlugin
 import com.codex.remote.domain.RemoteServerInfo
 import com.codex.remote.domain.RemoteSkill
+import com.codex.remote.domain.RemoteSideChatState
 import com.codex.remote.domain.RemoteTerminalState
 import com.codex.remote.domain.RemoteThread
 import com.codex.remote.domain.ReviewTargetKind
@@ -60,15 +62,18 @@ import com.codex.remote.domain.SavedConnection
 import com.codex.remote.domain.TimelineItem
 import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoalStatus
+import com.codex.remote.domain.ThreadActivityPhase
 import com.codex.remote.domain.groupThreadsByProject
 import com.codex.remote.domain.mergeConversationHistory
 import com.codex.remote.domain.mergeTimelineHistory
+import com.codex.remote.domain.mergeTimelineTail
 import com.codex.remote.domain.composerToken
 import com.codex.remote.domain.containsComposerToken
 import com.codex.remote.domain.withThreadArchived
 import com.codex.remote.domain.withThreadRenamed
 import com.codex.remote.domain.withoutArchivedThreads
 import com.codex.remote.domain.isDataSaverActive
+import com.codex.remote.domain.hasActiveThreadRuns
 import com.codex.remote.domain.remoteAssetMimeType
 import com.codex.remote.domain.remoteFileDisplayName
 import com.codex.remote.domain.dataSaverLoadAllThreads
@@ -116,6 +121,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var rpc: CodexRpcClient? = null
     private var eventJob: Job? = null
     private var reconnectRestore: ReconnectRestore? = null
+    private val sessionApprovalOverrides = SessionApprovalOverrides()
+    private var backgroundThreadReleaseJob: Job? = null
+    private var releasedThreadSubscriptionId: String? = null
+    private val pendingTurnSyncJobs = mutableMapOf<String, Job>()
+    private var selectedThreadRefreshJob: Job? = null
+    private var selectedThreadSyncJob: Job? = null
+    private var lastSelectedThreadRefreshAtMs = 0L
     private var didLoadInitialState = false
     private var activeTurnStartedAtMs: Long? = null
     private var activeTurnUserItemId: String? = null
@@ -131,6 +143,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var connectJob: Job? = null
     private var connectionGeneration = 0L
     private var appInForeground = true
+    private var backgroundedAtMs: Long? = null
     private var pendingNotificationThreadId: String? = null
 
     init {
@@ -497,6 +510,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         afterConnect: (() -> Unit)? = null,
     ) {
         val generation = ++connectionGeneration
+        backgroundThreadReleaseJob?.cancel()
+        backgroundThreadReleaseJob = null
+        releasedThreadSubscriptionId = null
         connectJob?.cancel()
         connectJob = viewModelScope.launch {
             connectInternal(connection, fromStartup, generation)
@@ -525,6 +541,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         generation: Long,
     ) {
         val previousState = _state.value
+        if (previousState.activeConnection?.id != connection.id) {
+            sessionApprovalOverrides.clear()
+        }
         val inheritedRestore = reconnectRestore?.takeIf { it.connectionId == connection.id }
         val selectionRestore = inheritedRestore ?: if (previousState.activeConnection?.id == connection.id) {
             previousState.selectedThreadId?.let { threadId ->
@@ -768,6 +787,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 tryOpenPendingNotificationThread()
+                startSelectedThreadSync()
                 if (_state.value.showOnboarding) {
                     openOnboardingRootPicker()
                 }
@@ -984,6 +1004,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (clearActive) reconnectRestore = null
         refreshThreadsJob?.cancel()
         refreshThreadsJob = null
+        selectedThreadSyncJob?.cancel()
+        selectedThreadSyncJob = null
         eventJob?.cancel()
         eventJob = null
         fileSearchJob?.cancel()
@@ -1059,6 +1081,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 activeTurnId = null,
                 reviewThreadId = null,
                 pendingApproval = null,
+                pendingApprovalThreadId = null,
                 pendingHostKeyFingerprint = null,
             )
         }
@@ -1069,7 +1092,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (state.remoteAccount?.canRunCodex != true) {
                 state.copy(notice = "请先登录远端 Codex")
             } else {
-                state.copy(
+                state.stashSelectedThreadRuntime().copy(
                     selectedThreadId = null,
                     timelineThreadId = null,
                     reviewThreadId = null,
@@ -1083,6 +1106,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     isOlderHistoryLoading = false,
                     olderHistoryError = null,
                     consumedHistoryCursors = emptySet(),
+                    isTurnRunning = false,
+                    activeTurnId = null,
+                    pendingApproval = null,
+                    pendingApprovalThreadId = null,
                     selectedCollaborationMode = state.defaultCollaborationMode(),
                 )
             }
@@ -1102,7 +1129,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun leaveProject() {
         _state.update { state ->
-            state.copy(
+            state.stashSelectedThreadRuntime().copy(
                 selectedProjectPath = null,
                 selectedThreadId = null,
                 timelineThreadId = null,
@@ -1123,6 +1150,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 isProjectPickerLoading = false,
                 isProjectFolderCreating = false,
                 projectFolderCreateError = null,
+                isTurnRunning = false,
+                activeTurnId = null,
+                pendingApproval = null,
+                pendingApprovalThreadId = null,
                 selectedCollaborationMode = state.defaultCollaborationMode(),
                 notice = "已切换为不在项目中，新会话将保存到默认位置",
             )
@@ -1143,6 +1174,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val client = rpc ?: return
+        if (_state.value.selectedThreadId != thread.id) {
+            _state.update { it.stashSelectedThreadRuntime() }
+        }
         viewModelScope.launch {
             val connectionId = _state.value.activeConnection?.id ?: return@launch
             val projectPath = _state.value.projects
@@ -1152,9 +1186,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val cached = withContext(Dispatchers.IO) {
                 runCatching { conversationCache.load(connectionId, thread.id) }.getOrNull()
             }
+            val background = _state.value.backgroundThreads[thread.id]
             val seedTimeline = mergeConversationHistory(
                 cached?.timeline.orEmpty(),
-                if (_state.value.timelineThreadId == thread.id) _state.value.timeline else emptyList(),
+                mergeConversationHistory(
+                    background?.timeline.orEmpty(),
+                    if (_state.value.timelineThreadId == thread.id) _state.value.timeline else emptyList(),
+                ),
             )
             _state.update { state ->
                 val threads = if (state.threads.any { it.id == thread.id }) {
@@ -1170,10 +1208,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     selectedProjectPath = projectPath,
                     selectedThreadId = thread.id,
+                    backgroundThreads = state.backgroundThreads - thread.id,
                     threadGoal = null,
                     isGoalLoading = true,
                     goalError = null,
-                    threadTokenUsage = null,
+                    threadTokenUsage = background?.tokenUsage,
                     timeline = seedTimeline,
                     timelineThreadId = thread.id,
                     olderHistoryCursor = null,
@@ -1182,8 +1221,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     olderHistoryError = null,
                     consumedHistoryCursors = emptySet(),
                     isBusy = true,
-                    isTurnRunning = thread.status.isRemoteThreadActive(),
-                    activeTurnId = null,
+                    isTurnRunning = background?.isTurnRunning == true ||
+                        thread.status.isRemoteThreadActive(),
+                    activeTurnId = background?.activeTurnId,
+                    pendingApproval = background?.pendingApproval,
+                    pendingApprovalThreadId = background?.pendingApproval?.let { thread.id },
                     reviewThreadId = null,
                 )
             }
@@ -1227,7 +1269,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     olderHistoryError = null,
                     consumedHistoryCursors = emptySet(),
                     isBusy = false,
-                    isTurnRunning = session.activeTurnId != null || thread.status.isRemoteThreadActive(),
+                    isTurnRunning = session.activeTurnId != null,
                     activeTurnId = session.activeTurnId,
                     selectedModel = model?.id ?: state.selectedModel,
                     selectedReasoningEffort = session.reasoningEffort
@@ -1444,9 +1486,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     failedComposerSubmission = pending,
                 )
             }
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { pendingSubmissionStore.save(pending) }
-            }
+            runCatching { pendingSubmissionStore.saveBlocking(pending) }
         }
         if (_state.value.activeConnection == null) {
             restoreDraft("请先选择并连接远端主机")
@@ -1507,8 +1547,41 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val mentions = resolveComposerMentions(prompt, cwd, selectedMentions, currentState)
         val steeringThreadId = currentState.selectedThreadId.takeIf { currentState.isTurnRunning }
         val steeringTurnId = currentState.activeTurnId.takeIf { currentState.isTurnRunning }
+        if (currentState.isTurnRunning &&
+            steeringThreadId != null &&
+            steeringTurnId == null
+        ) {
+            val pending = FailedComposerSubmission(
+                threadId = steeringThreadId,
+                text = text,
+                mentions = selectedMentions,
+                images = attachments,
+                files = fileAttachments,
+                asGoal = asGoal,
+            )
+            runCatching { pendingSubmissionStore.saveBlocking(pending) }
+            _state.update {
+                it.copy(notice = "正在同步运行中的任务，完成后会自动发送")
+            }
+            pendingTurnSyncJobs.remove(steeringThreadId)?.cancel()
+            pendingTurnSyncJobs[steeringThreadId] = viewModelScope.launch {
+                val ready = waitForTurnSync(steeringThreadId)
+                pendingTurnSyncJobs.remove(steeringThreadId)
+                if (_state.value.selectedThreadId != steeringThreadId || !ready) {
+                    _state.update {
+                        it.copy(
+                            failedComposerSubmission = pending,
+                            notice = "任务状态同步超时，内容已保存为草稿",
+                        )
+                    }
+                    return@launch
+                }
+                sendMessage(text, selectedMentions, attachments, fileAttachments, asGoal)
+            }
+            return
+        }
         if (currentState.isTurnRunning && (steeringThreadId == null || steeringTurnId == null)) {
-            restoreDraft("正在恢复运行中的任务，请等远端 turn id 同步后再追加消息")
+            restoreDraft("正在恢复运行中的任务，请稍后重试")
             return
         }
         val uploadPlan = fileAttachments.takeIf { it.isNotEmpty() }?.let { files ->
@@ -1713,6 +1786,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     failedSubmission
                 }
+                runCatching { pendingSubmissionStore.saveBlocking(submissionToPersist) }
                 _state.update {
                     if (missingThread) {
                         val remainingThreads = it.threads.filterNot { thread -> thread.id == submissionThreadId }
@@ -1735,6 +1809,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             activeTurnId = null,
                             reviewThreadId = null,
                             pendingApproval = null,
+                            pendingApprovalThreadId = null,
                             failedComposerSubmission = submissionToPersist,
                         )
                     } else {
@@ -1750,7 +1825,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 viewModelScope.launch(Dispatchers.IO) {
-                    runCatching { pendingSubmissionStore.save(submissionToPersist) }
                     if (missingThread) {
                         val connectionId = currentState.activeConnection?.id
                         val staleThreadId = submissionThreadId
@@ -1784,6 +1858,94 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    private fun startSelectedThreadSync() {
+        selectedThreadSyncJob?.cancel()
+        selectedThreadSyncJob = viewModelScope.launch {
+            while (true) {
+                delay(SELECTED_THREAD_SYNC_INTERVAL_MS)
+                syncSelectedThreadFromRemote()
+            }
+        }
+    }
+
+    private suspend fun syncSelectedThreadFromRemote() {
+        val state = _state.value
+        if (!appInForeground ||
+            state.connectionStatus != ConnectionStatus.CONNECTED ||
+            state.isBusy ||
+            state.isOlderHistoryLoading
+        ) {
+            return
+        }
+        val threadId = state.selectedThreadId ?: return
+        if (state.timelineThreadId != threadId) return
+        val localThread = state.threads.firstOrNull { it.id == threadId } ?: return
+        val client = rpc ?: return
+        val remoteThread = runCatching {
+            withTimeout(SELECTED_THREAD_SYNC_TIMEOUT_MS) { client.readThread(threadId) }
+        }.getOrNull() ?: return
+        val remoteActive = remoteThread.status.isRemoteThreadActive()
+        if (!remoteActive && remoteThread.updatedAt <= localThread.updatedAt) return
+        val itemsView = if (state.isDataSaverActive) "summary" else "full"
+        val remoteTail = runCatching {
+            withTimeout(SELECTED_THREAD_SYNC_TIMEOUT_MS) {
+                client.loadLatestThreadTail(threadId, itemsView = itemsView)
+            }
+        }.getOrNull() ?: return
+        _state.update { current ->
+            if (current.selectedThreadId != threadId || current.timelineThreadId != threadId) {
+                return@update current
+            }
+            val threads = current.threads.map { thread ->
+                if (thread.id == threadId) remoteThread else thread
+            }
+            val groupedProjects = groupThreadsByProject(threads)
+            current.copy(
+                threads = threads,
+                projects = groupedProjects + current.projects.filterNot { project ->
+                    groupedProjects.any { grouped -> grouped.path == project.path }
+                },
+                timeline = mergeTimelineTail(current.timeline, remoteTail),
+                isTurnRunning = remoteActive,
+                activeTurnId = if (remoteActive) current.activeTurnId else null,
+                reviewThreadId = if (remoteActive) current.reviewThreadId else null,
+            )
+        }
+    }
+
+    private fun scheduleSelectedThreadRefresh() {
+        if (!appInForeground) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSelectedThreadRefreshAtMs < REMOTE_THREAD_REFRESH_COOLDOWN_MS) return
+        selectedThreadRefreshJob?.cancel()
+        selectedThreadRefreshJob = viewModelScope.launch {
+            delay(REMOTE_THREAD_REFRESH_DEBOUNCE_MS)
+            val state = _state.value
+            val threadId = state.selectedThreadId ?: return@launch
+            if (state.connectionStatus != ConnectionStatus.CONNECTED ||
+                state.isBusy ||
+                state.isTurnRunning ||
+                state.pendingApproval != null
+            ) {
+                return@launch
+            }
+            val thread = state.threads.firstOrNull { it.id == threadId } ?: return@launch
+            lastSelectedThreadRefreshAtMs = SystemClock.elapsedRealtime()
+            selectThread(thread)
+        }
+    }
+
+    private suspend fun waitForTurnSync(threadId: String): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + TURN_SYNC_TIMEOUT_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val state = _state.value
+            if (state.selectedThreadId != threadId) return false
+            if (!state.isTurnRunning || state.activeTurnId != null) return true
+            delay(150)
+        }
+        return false
     }
 
     fun clearFailedComposerSubmission() = _state.update {
@@ -2619,12 +2781,192 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun sendSideChat(text: String) {
+        val prompt = text.trim()
+        if (prompt.isEmpty()) return
+        val state = _state.value
+        val sideChat = state.sideChat
+        if (sideChat.isStarting) return
+        if (state.activeConnection == null) {
+            _state.update { it.copy(sideChat = it.sideChat.copy(error = "请先连接远端主机")) }
+            return
+        }
+        val client = rpc
+        if (client == null) {
+            _state.update { it.copy(sideChat = it.sideChat.copy(error = "SSH 连接已断开")) }
+            return
+        }
+        if (state.remoteAccount?.canRunCodex != true) {
+            _state.update { it.copy(sideChat = it.sideChat.copy(error = "远端 Codex 尚未登录")) }
+            return
+        }
+        val model = state.selectedModel
+        if (model == null) {
+            _state.update { it.copy(sideChat = it.sideChat.copy(error = "远端没有返回可用模型")) }
+            return
+        }
+
+        val localItemId = "side-local-${UUID.randomUUID()}"
+        val userItem = TimelineItem(
+            id = localItemId,
+            kind = TimelineKind.USER,
+            body = prompt,
+        )
+        _state.update {
+            it.copy(
+                sideChat = it.sideChat.copy(
+                    timeline = it.sideChat.timeline + userItem,
+                    isStarting = it.sideChat.threadId == null,
+                    error = null,
+                ),
+            )
+        }
+
+        if (sideChat.isTurnRunning) {
+            val threadId = sideChat.threadId
+            val turnId = sideChat.activeTurnId
+            if (threadId == null || turnId == null) {
+                _state.update {
+                    it.copy(
+                        sideChat = it.sideChat.copy(
+                            timeline = it.sideChat.timeline.filterNot { item -> item.id == localItemId },
+                            error = "正在同步侧边聊天，请稍后再试",
+                        ),
+                    )
+                }
+                return
+            }
+            viewModelScope.launch {
+                runCatching {
+                    client.steerTurn(
+                        threadId = threadId,
+                        expectedTurnId = turnId,
+                        text = prompt,
+                    )
+                }.onFailure { error ->
+                    _state.update {
+                        it.copy(
+                            sideChat = it.sideChat.copy(
+                                timeline = it.sideChat.timeline.filterNot { item -> item.id == localItemId },
+                                error = friendlyError(error),
+                            ),
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        val parentThreadId = state.selectedThreadId
+        val cwd = state.threads.firstOrNull { it.id == parentThreadId }
+            ?.cwd
+            ?.takeIf(String::isNotBlank)
+            ?: state.selectedProjectPath?.takeIf(String::isNotBlank)
+            ?: state.projectRoot
+        val serviceTier = state.selectedServiceTier
+        val reasoningEffort = state.selectedReasoningEffort
+        val approvalPolicy = state.approvalPolicy
+        val approvalsReviewer = state.approvalsReviewer
+        val permissionProfile = state.selectedPermissionProfile
+        val collaborationMode = state.collaborationModes
+            .firstOrNull { it.mode == state.selectedCollaborationMode }
+
+        viewModelScope.launch {
+            runCatching {
+                val threadId = sideChat.threadId ?: client.startEphemeralSideChat(
+                    parentThreadId = parentThreadId,
+                    cwd = cwd,
+                    model = model,
+                    serviceTier = serviceTier,
+                    approvalPolicy = approvalPolicy,
+                    approvalsReviewer = approvalsReviewer,
+                    permissionProfile = permissionProfile,
+                ).also { startedThreadId ->
+                    _state.update {
+                        it.copy(
+                            sideChat = it.sideChat.copy(
+                                threadId = startedThreadId,
+                                parentThreadId = parentThreadId,
+                            ),
+                        )
+                    }
+                }
+                val turnId = client.startTurn(
+                    threadId = threadId,
+                    text = prompt,
+                    cwd = cwd,
+                    model = model,
+                    reasoningEffort = reasoningEffort,
+                    serviceTier = serviceTier,
+                    approvalPolicy = approvalPolicy,
+                    approvalsReviewer = approvalsReviewer,
+                    permissionProfile = permissionProfile,
+                    collaborationMode = collaborationMode,
+                )
+                _state.update {
+                    it.copy(
+                        sideChat = it.sideChat.copy(
+                            isStarting = false,
+                            isTurnRunning = true,
+                            activeTurnId = turnId,
+                            error = null,
+                        ),
+                    )
+                }
+            }.onFailure { error ->
+                _state.update {
+                    it.copy(
+                        sideChat = it.sideChat.copy(
+                            timeline = it.sideChat.timeline.filterNot { item -> item.id == localItemId },
+                            isStarting = false,
+                            isTurnRunning = false,
+                            activeTurnId = null,
+                            error = friendlyError(error),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopSideChat() {
+        val client = rpc ?: return
+        val sideChat = _state.value.sideChat
+        val threadId = sideChat.threadId ?: return
+        val turnId = sideChat.activeTurnId
+        if (turnId == null) {
+            _state.update { it.copy(sideChat = it.sideChat.copy(error = "正在同步侧边聊天，请稍后再试")) }
+            return
+        }
+        viewModelScope.launch {
+            runCatching { client.interruptTurn(threadId, turnId) }.onFailure { error ->
+                _state.update { it.copy(sideChat = it.sideChat.copy(error = friendlyError(error))) }
+            }
+        }
+    }
+
+    fun resetSideChat() {
+        if (_state.value.sideChat.isTurnRunning) stopSideChat()
+        _state.update { it.copy(sideChat = RemoteSideChatState()) }
+    }
+
     fun respondToApproval(decision: String, answers: Map<String, List<String>> = emptyMap()) {
         val approval = _state.value.pendingApproval ?: return
+        val approvalThreadId = _state.value.pendingApprovalThreadId
         val client = rpc ?: return
         viewModelScope.launch {
             runCatching { client.respondToApproval(approval, decision, answers) }
-                .onSuccess { _state.update { it.copy(pendingApproval = null) } }
+                .onSuccess {
+                    if (decision == "acceptForSession" && approvalThreadId != null) {
+                        sessionApprovalOverrides.remember(approvalThreadId, approval.kind)
+                    }
+                    _state.update {
+                        it.copy(
+                            pendingApproval = null,
+                            pendingApprovalThreadId = null,
+                        )
+                    }
+                }
                 .onFailure(::showError)
         }
     }
@@ -3346,15 +3688,52 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         eventJob = viewModelScope.launch {
             client.events.collect { event ->
                 when (event) {
-                    is AppServerEvent.ItemUpsert -> upsertItem(event.threadId, event.item)
-                    is AppServerEvent.AgentDelta -> appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.AGENT)
-                    is AppServerEvent.PlanDelta -> appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.PLAN)
-                    is AppServerEvent.ReasoningDelta -> appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.REASONING)
-                    is AppServerEvent.OutputDelta -> appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.COMMAND)
+                    is AppServerEvent.ItemUpsert -> {
+                        if (!handleBackgroundItemUpsert(event.threadId, event.item) &&
+                            !handleSideChatItemUpsert(event.threadId, event.item)
+                        ) {
+                            upsertItem(event.threadId, event.item)
+                        }
+                    }
+                    is AppServerEvent.AgentDelta -> {
+                        if (!appendBackgroundDelta(event.threadId, event.itemId, event.delta, TimelineKind.AGENT) &&
+                            !appendSideChatDelta(event.threadId, event.itemId, event.delta, TimelineKind.AGENT)
+                        ) {
+                            appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.AGENT)
+                        }
+                    }
+                    is AppServerEvent.PlanDelta -> {
+                        if (!appendBackgroundDelta(event.threadId, event.itemId, event.delta, TimelineKind.PLAN) &&
+                            !appendSideChatDelta(event.threadId, event.itemId, event.delta, TimelineKind.PLAN)
+                        ) {
+                            appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.PLAN)
+                        }
+                    }
+                    is AppServerEvent.ReasoningDelta -> {
+                        if (!appendBackgroundDelta(event.threadId, event.itemId, event.delta, TimelineKind.REASONING) &&
+                            !appendSideChatDelta(event.threadId, event.itemId, event.delta, TimelineKind.REASONING)
+                        ) {
+                            appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.REASONING)
+                        }
+                    }
+                    is AppServerEvent.OutputDelta -> {
+                        if (!appendBackgroundDelta(event.threadId, event.itemId, event.delta, TimelineKind.COMMAND) &&
+                            !appendSideChatDelta(event.threadId, event.itemId, event.delta, TimelineKind.COMMAND)
+                        ) {
+                            appendDelta(event.threadId, event.itemId, event.delta, TimelineKind.COMMAND)
+                        }
+                    }
                     is AppServerEvent.TurnRunning -> {
+                        if (handleSideChatTurnRunning(event)) return@collect
+                        if (handleBackgroundTurnRunning(event)) return@collect
                         if (!_state.value.acceptsThreadEvent(event.threadId)) return@collect
                         val wasRunning = _state.value.isTurnRunning
-                        ConnectionKeepAliveService.setTurnActive(getApplication(), event.running)
+                        ConnectionKeepAliveService.setTurnActive(
+                            getApplication(),
+                            event.running ||
+                                _state.value.sideChat.isTurnRunning ||
+                                _state.value.backgroundThreads.values.any(BackgroundThreadState::isTurnRunning),
+                        )
                         if (event.running) {
                             if (activeTurnStartedAtMs == null) {
                                 activeTurnStartedAtMs = SystemClock.elapsedRealtime()
@@ -3391,7 +3770,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 isTurnRunning = event.running,
                                 activeTurnId = if (event.running) event.turnId else null,
                                 reviewThreadId = if (event.running) state.reviewThreadId else null,
-                                pendingApproval = if (event.running) state.pendingApproval else null,
+                                pendingApproval = if (
+                                    !event.running && state.pendingApprovalThreadId == event.threadId
+                                ) {
+                                    null
+                                } else {
+                                    state.pendingApproval
+                                },
+                                pendingApprovalThreadId = if (
+                                    !event.running && state.pendingApprovalThreadId == event.threadId
+                                ) {
+                                    null
+                                } else {
+                                    state.pendingApprovalThreadId
+                                },
                                 timeline = timeline,
                             )
                         }
@@ -3435,38 +3827,66 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is AppServerEvent.Approval -> {
-                        val accepted = _state.value.acceptsThreadEvent(event.threadId)
+                        val accepted = _state.value.acceptsThreadEvent(event.threadId) ||
+                            _state.value.sideChat.threadId == event.threadId
+                        if (!accepted && handleBackgroundApproval(event, client)) return@collect
                         if (accepted) {
-                            _state.update { state -> state.copy(pendingApproval = event.request) }
-                            val state = _state.value
-                            if (!appInForeground && state.notificationsEnabled) {
-                                val threadTitle = state.threads
-                                    .firstOrNull { it.id == event.threadId }
-                                    ?.title
-                                    .orEmpty()
-                                event.threadId?.let { threadId ->
-                                    notifier.notifyApprovalRequired(
-                                        threadId = threadId,
-                                        threadTitle = threadTitle,
-                                        detail = listOf(event.request.title, event.request.detail)
-                                            .filterNotNull()
-                                            .filter(String::isNotBlank)
-                                            .joinToString("\n"),
-                                        language = state.appLanguage,
+                            if (sessionApprovalOverrides.shouldAutoApprove(event.threadId, event.request.kind)) {
+                                viewModelScope.launch {
+                                    runCatching {
+                                        client.respondToApproval(event.request, decision = "accept")
+                                    }.onFailure { error ->
+                                        _state.update { state ->
+                                            state.copy(
+                                                pendingApproval = event.request,
+                                                pendingApprovalThreadId = event.threadId,
+                                                notice = friendlyError(error),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                _state.update { state ->
+                                    state.copy(
+                                        pendingApproval = event.request,
+                                        pendingApprovalThreadId = event.threadId,
                                     )
+                                }
+                                val state = _state.value
+                                if (!appInForeground && state.notificationsEnabled) {
+                                    val threadTitle = state.threads
+                                        .firstOrNull { it.id == event.threadId }
+                                        ?.title
+                                        .orEmpty()
+                                    event.threadId?.let { threadId ->
+                                        notifier.notifyApprovalRequired(
+                                            threadId = threadId,
+                                            threadTitle = threadTitle,
+                                            detail = listOf(event.request.title, event.request.detail)
+                                                .filterNotNull()
+                                                .filter(String::isNotBlank)
+                                                .joinToString("\n"),
+                                            language = state.appLanguage,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                     AppServerEvent.AccountChanged -> refreshRemoteAccount()
-                    AppServerEvent.ThreadsChanged -> refreshThreads()
+                    AppServerEvent.ThreadsChanged -> {
+                        refreshThreads()
+                        scheduleSelectedThreadRefresh()
+                    }
                     AppServerEvent.SkillsChanged -> {
                         if (_state.value.composerCatalogCwd != null) {
                             refreshComposerCatalog(forceReload = true)
                         }
                     }
                     is AppServerEvent.GoalUpdated -> _state.update { state ->
-                        if (state.selectedThreadId == event.threadId) {
+                        if (state.sideChat.threadId == event.threadId) {
+                            state
+                        } else if (state.selectedThreadId == event.threadId) {
                             state.copy(threadGoal = event.goal, isGoalLoading = false, goalError = null)
                         } else {
                             state
@@ -3474,7 +3894,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is AppServerEvent.GoalCleared -> {
                         _state.update { state ->
-                            if (state.selectedThreadId == event.threadId) {
+                            if (state.sideChat.threadId == event.threadId) {
+                                state
+                            } else if (state.selectedThreadId == event.threadId) {
                                 state.copy(threadGoal = null, isGoalLoading = false, goalError = null)
                             } else {
                                 state
@@ -3499,6 +3921,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 } else {
                                     state.threadTokenUsage
                                 },
+                                sideChat = if (state.sideChat.threadId == event.threadId) {
+                                    state.sideChat.copy(tokenUsage = event.usage)
+                                } else {
+                                    state.sideChat
+                                },
+                                backgroundThreads = state.backgroundThreads[event.threadId]?.let { background ->
+                                    state.backgroundThreads + (
+                                        event.threadId to background.copy(
+                                            tokenUsage = event.usage,
+                                            updatedAtMs = System.currentTimeMillis(),
+                                        )
+                                        )
+                                } ?: state.backgroundThreads,
                                 todayTokenUsage = todayUsage ?: state.todayTokenUsage,
                             )
                         }
@@ -3507,7 +3942,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(rateLimits = event.rateLimits, isStatusLoading = false, statusError = null)
                     }
                     is AppServerEvent.ContextCompacted -> {
-                        if (_state.value.selectedThreadId == event.threadId) {
+                        if (_state.value.sideChat.threadId == event.threadId) {
+                            _state.update { state ->
+                                val marker = TimelineItem(
+                                    id = "side-compaction-${UUID.randomUUID()}",
+                                    kind = TimelineKind.COMPACTION,
+                                    title = "侧边聊天上下文已压缩",
+                                )
+                                state.copy(sideChat = state.sideChat.copy(timeline = state.sideChat.timeline + marker))
+                            }
+                        } else if (handleBackgroundContextCompacted(event.threadId)) {
+                            // Background timeline updated.
+                        } else if (_state.value.selectedThreadId == event.threadId) {
                             _state.update { state ->
                                 val marker = TimelineItem(
                                     id = "compaction-${UUID.randomUUID()}",
@@ -3543,6 +3989,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is AppServerEvent.ThreadSettingsUpdated -> _state.update { state ->
+                        if (state.sideChat.threadId == event.threadId) return@update state
                         if (state.selectedThreadId != event.threadId) return@update state
                         val model = state.models.firstOrNull { it.id == event.settings.model }
                         state.copy(
@@ -3585,6 +4032,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                     connectionMessage = localizedErrorMessage(event.message),
                                     notice = localizedErrorMessage(event.message),
                                     pendingApproval = null,
+                                    pendingApprovalThreadId = null,
                                     isTurnRunning = false,
                                     activeTurnId = null,
                                     reviewThreadId = null,
@@ -3599,15 +4047,50 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 runCatching { persistCurrentConversation() }
                             }
                         } else {
+                            if (handleBackgroundFailure(event)) return@collect
                             _state.update { state ->
                                 when {
                                     event.threadId == null -> state.copy(notice = localizedErrorMessage(event.message))
+                                    state.sideChat.threadId == event.threadId -> state.copy(
+                                        sideChat = state.sideChat.copy(
+                                            error = localizedErrorMessage(event.message),
+                                            isStarting = false,
+                                            isTurnRunning = false,
+                                            activeTurnId = null,
+                                            timeline = state.sideChat.timeline.withRunningItemsCompleted(),
+                                        ),
+                                        pendingApproval = if (state.pendingApprovalThreadId == event.threadId) {
+                                            null
+                                        } else {
+                                            state.pendingApproval
+                                        },
+                                        pendingApprovalThreadId = if (
+                                            state.pendingApprovalThreadId == event.threadId
+                                        ) {
+                                            null
+                                        } else {
+                                            state.pendingApprovalThreadId
+                                        },
+                                    )
                                     state.acceptsThreadEvent(event.threadId) -> state.copy(
                                         notice = localizedErrorMessage(event.message),
                                         isTurnRunning = false,
                                         activeTurnId = null,
                                         reviewThreadId = null,
-                                        pendingApproval = null,
+                                        pendingApproval = if (
+                                            state.pendingApprovalThreadId == event.threadId
+                                        ) {
+                                            null
+                                        } else {
+                                            state.pendingApproval
+                                        },
+                                        pendingApprovalThreadId = if (
+                                            state.pendingApprovalThreadId == event.threadId
+                                        ) {
+                                            null
+                                        } else {
+                                            state.pendingApprovalThreadId
+                                        },
                                         timeline = state.timeline.withRunningItemsCompleted(),
                                     )
                                     else -> state
@@ -3707,6 +4190,347 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 "远端 Codex 版本不支持 Goal，请先更新远端 Codex"
             else -> friendlyError(error)
         }
+    }
+
+    private fun handleBackgroundItemUpsert(threadId: String?, item: TimelineItem): Boolean {
+        if (threadId == null) return false
+        var handled = false
+        _state.update { state ->
+            if (state.selectedThreadId == threadId || state.sideChat.threadId == threadId) {
+                return@update state
+            }
+            val background = state.backgroundThreads[threadId] ?: return@update state
+            handled = true
+            val timeline = background.timeline
+            val index = timeline.indexOfFirst { it.id == item.id }
+            val localUserIndex = if (item.kind == TimelineKind.USER) {
+                timeline.indexOfLast {
+                    it.id.startsWith("local-") &&
+                        it.kind == TimelineKind.USER &&
+                        it.body == item.body
+                }
+            } else {
+                -1
+            }
+            val nextTimeline = when {
+                index >= 0 -> timeline.toMutableList().also { it[index] = item }
+                localUserIndex >= 0 -> timeline.toMutableList().also { it[localUserIndex] = item }
+                else -> timeline + item
+            }.takeLast(MAX_BACKGROUND_TIMELINE_ITEMS)
+            state.copy(
+                backgroundThreads = state.backgroundThreads + (
+                    threadId to background.copy(
+                        timeline = nextTimeline,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    ),
+            )
+        }
+        return handled
+    }
+
+    private fun appendBackgroundDelta(
+        threadId: String?,
+        itemId: String,
+        delta: String,
+        kind: TimelineKind,
+    ): Boolean {
+        if (threadId == null) return false
+        var handled = false
+        _state.update { state ->
+            if (state.selectedThreadId == threadId || state.sideChat.threadId == threadId) {
+                return@update state
+            }
+            val background = state.backgroundThreads[threadId] ?: return@update state
+            handled = true
+            val index = background.timeline.indexOfFirst { it.id == itemId }
+            val timeline = if (index < 0) {
+                background.timeline + TimelineItem(
+                    id = itemId,
+                    kind = kind,
+                    body = delta,
+                    status = "inProgress",
+                )
+            } else {
+                background.timeline.toMutableList().also { items ->
+                    val item = items[index]
+                    items[index] = item.copy(body = item.body + delta)
+                }
+            }.takeLast(MAX_BACKGROUND_TIMELINE_ITEMS)
+            state.copy(
+                backgroundThreads = state.backgroundThreads + (
+                    threadId to background.copy(
+                        timeline = timeline,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    ),
+            )
+        }
+        return handled
+    }
+
+    private fun handleBackgroundTurnRunning(event: AppServerEvent.TurnRunning): Boolean {
+        val threadId = event.threadId ?: return false
+        var handled = false
+        var wasRunning = false
+        _state.update { state ->
+            if (state.selectedThreadId == threadId || state.sideChat.threadId == threadId) {
+                return@update state
+            }
+            val background = state.backgroundThreads[threadId] ?: return@update state
+            handled = true
+            wasRunning = background.isTurnRunning
+            val updated = background.copy(
+                isTurnRunning = event.running,
+                activeTurnId = if (event.running) event.turnId ?: background.activeTurnId else null,
+                pendingApproval = if (event.running) background.pendingApproval else null,
+                phase = if (event.running) {
+                    ThreadActivityPhase.RUNNING
+                } else {
+                    ThreadActivityPhase.COMPLETED
+                },
+                unread = !event.running,
+                error = null,
+                timeline = if (event.running) {
+                    background.timeline
+                } else {
+                    background.timeline.withRunningItemsCompleted()
+                },
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            state.copy(backgroundThreads = state.backgroundThreads + (threadId to updated))
+        }
+        if (!handled) return false
+        ConnectionKeepAliveService.setTurnActive(
+            getApplication(),
+            _state.value.hasActiveThreadRuns,
+        )
+        if (!event.running && wasRunning) {
+            val state = _state.value
+            if (state.notificationsEnabled) {
+                val background = state.backgroundThreads[threadId]
+                notifier.notifyTurnComplete(
+                    threadId = threadId,
+                    threadTitle = state.threads.firstOrNull { it.id == threadId }?.title.orEmpty(),
+                    summary = background?.timeline
+                        ?.lastOrNull { it.kind == TimelineKind.AGENT }
+                        ?.body
+                        .orEmpty(),
+                    language = state.appLanguage,
+                )
+            }
+            refreshThreads()
+            persistBackgroundConversation(threadId)
+        }
+        return true
+    }
+
+    private fun handleBackgroundApproval(
+        event: AppServerEvent.Approval,
+        client: CodexRpcClient,
+    ): Boolean {
+        val threadId = event.threadId ?: return false
+        if (_state.value.backgroundThreads[threadId] == null) return false
+        if (sessionApprovalOverrides.shouldAutoApprove(threadId, event.request.kind)) {
+            viewModelScope.launch {
+                runCatching { client.respondToApproval(event.request, decision = "accept") }
+                    .onFailure { error ->
+                        _state.update { it.copy(notice = friendlyError(error)) }
+                    }
+            }
+            return true
+        }
+        _state.update { state ->
+            val background = state.backgroundThreads[threadId] ?: return@update state
+            state.copy(
+                backgroundThreads = state.backgroundThreads + (
+                    threadId to background.copy(
+                        pendingApproval = event.request,
+                        phase = ThreadActivityPhase.APPROVAL,
+                        unread = true,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    ),
+            )
+        }
+        val state = _state.value
+        if (state.notificationsEnabled) {
+            notifier.notifyApprovalRequired(
+                threadId = threadId,
+                threadTitle = state.threads.firstOrNull { it.id == threadId }?.title.orEmpty(),
+                detail = listOf(event.request.title, event.request.detail)
+                    .filter(String::isNotBlank)
+                    .joinToString("\n"),
+                language = state.appLanguage,
+            )
+        }
+        return true
+    }
+
+    private fun handleBackgroundFailure(event: AppServerEvent.Failure): Boolean {
+        val threadId = event.threadId ?: return false
+        var handled = false
+        _state.update { state ->
+            if (state.selectedThreadId == threadId || state.sideChat.threadId == threadId) {
+                return@update state
+            }
+            val background = state.backgroundThreads[threadId] ?: return@update state
+            handled = true
+            state.copy(
+                backgroundThreads = state.backgroundThreads + (
+                    threadId to background.copy(
+                        isTurnRunning = false,
+                        activeTurnId = null,
+                        pendingApproval = null,
+                        phase = ThreadActivityPhase.FAILED,
+                        unread = true,
+                        error = localizedErrorMessage(event.message),
+                        timeline = background.timeline.withRunningItemsCompleted(),
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    ),
+            )
+        }
+        if (!handled) return false
+        ConnectionKeepAliveService.setTurnActive(
+            getApplication(),
+            _state.value.hasActiveThreadRuns,
+        )
+        val state = _state.value
+        if (state.notificationsEnabled) {
+            notifier.notifyTurnComplete(
+                threadId = threadId,
+                threadTitle = state.threads.firstOrNull { it.id == threadId }?.title.orEmpty(),
+                summary = localizedErrorMessage(event.message),
+                language = state.appLanguage,
+            )
+        }
+        persistBackgroundConversation(threadId)
+        return true
+    }
+
+    private fun handleBackgroundContextCompacted(threadId: String): Boolean {
+        var handled = false
+        _state.update { state ->
+            if (state.selectedThreadId == threadId || state.sideChat.threadId == threadId) {
+                return@update state
+            }
+            val background = state.backgroundThreads[threadId] ?: return@update state
+            handled = true
+            val marker = TimelineItem(
+                id = "background-compaction-${UUID.randomUUID()}",
+                kind = TimelineKind.COMPACTION,
+                title = "上下文已压缩",
+            )
+            state.copy(
+                backgroundThreads = state.backgroundThreads + (
+                    threadId to background.copy(
+                        timeline = (background.timeline + marker).takeLast(MAX_BACKGROUND_TIMELINE_ITEMS),
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    ),
+            )
+        }
+        return handled
+    }
+
+    private fun persistBackgroundConversation(threadId: String) {
+        val state = _state.value
+        val connectionId = state.activeConnection?.id ?: return
+        val background = state.backgroundThreads[threadId] ?: return
+        val snapshot = state.copy(
+            selectedThreadId = threadId,
+            timelineThreadId = threadId,
+            timeline = background.timeline,
+            threadTokenUsage = background.tokenUsage,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { saveConversationSnapshot(snapshot, connectionId, threadId) }
+        }
+    }
+
+    private fun handleSideChatItemUpsert(threadId: String?, item: TimelineItem): Boolean {
+        if (threadId == null || _state.value.sideChat.threadId != threadId) return false
+        _state.update { state ->
+            val timeline = state.sideChat.timeline
+            val index = timeline.indexOfFirst { it.id == item.id }
+            val localUserIndex = if (item.kind == TimelineKind.USER) {
+                timeline.indexOfLast {
+                    it.id.startsWith("side-local-") &&
+                        it.kind == TimelineKind.USER &&
+                        it.body == item.body
+                }
+            } else {
+                -1
+            }
+            val nextTimeline = when {
+                index >= 0 -> timeline.toMutableList().also { it[index] = item }
+                localUserIndex >= 0 -> timeline.toMutableList().also { it[localUserIndex] = item }
+                else -> timeline + item
+            }
+            state.copy(sideChat = state.sideChat.copy(timeline = nextTimeline))
+        }
+        return true
+    }
+
+    private fun appendSideChatDelta(
+        threadId: String?,
+        itemId: String,
+        delta: String,
+        kind: TimelineKind,
+    ): Boolean {
+        if (threadId == null || _state.value.sideChat.threadId != threadId) return false
+        _state.update { state ->
+            val index = state.sideChat.timeline.indexOfFirst { it.id == itemId }
+            val timeline = if (index < 0) {
+                state.sideChat.timeline + TimelineItem(
+                    id = itemId,
+                    kind = kind,
+                    body = delta,
+                    status = "inProgress",
+                )
+            } else {
+                state.sideChat.timeline.toMutableList().also { items ->
+                    val item = items[index]
+                    items[index] = item.copy(body = item.body + delta)
+                }
+            }
+            state.copy(sideChat = state.sideChat.copy(timeline = timeline))
+        }
+        return true
+    }
+
+    private fun handleSideChatTurnRunning(event: AppServerEvent.TurnRunning): Boolean {
+        val state = _state.value
+        val threadId = event.threadId ?: return false
+        if (state.sideChat.threadId != threadId) return false
+        _state.update { current ->
+            val sideChat = current.sideChat
+            val clearApproval = !event.running && current.pendingApprovalThreadId == threadId
+            current.copy(
+                sideChat = sideChat.copy(
+                    isStarting = false,
+                    isTurnRunning = event.running,
+                    activeTurnId = if (event.running) {
+                        event.turnId ?: sideChat.activeTurnId
+                    } else {
+                        null
+                    },
+                    timeline = if (event.running) {
+                        sideChat.timeline
+                    } else {
+                        sideChat.timeline.withRunningItemsCompleted()
+                    },
+                ),
+                pendingApproval = if (clearApproval) null else current.pendingApproval,
+                pendingApprovalThreadId = if (clearApproval) null else current.pendingApprovalThreadId,
+            )
+        }
+        ConnectionKeepAliveService.setTurnActive(
+            getApplication(),
+            _state.value.hasActiveThreadRuns,
+        )
+        return true
     }
 
     private fun upsertItem(threadId: String?, item: TimelineItem) = _state.update { state ->
@@ -3943,7 +4767,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val client = rpc
         val cwd = state.composerCatalogCwdForRequest()
         changesJob?.cancel()
-        if (client == null || state.selectedThreadId == null || cwd.isBlank()) {
+        if (client == null ||
+            (state.selectedThreadId == null && state.selectedProjectPath == null) ||
+            cwd.isBlank()
+        ) {
             _state.update {
                 it.copy(
                     changes = null,
@@ -4186,6 +5013,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun markConnectionLost(error: Throwable) {
         eventJob?.cancel()
         eventJob = null
+        selectedThreadSyncJob?.cancel()
+        selectedThreadSyncJob = null
         rpc?.close()
         rpc = null
         ConnectionKeepAliveService.setTurnActive(getApplication(), active = false)
@@ -4197,6 +5026,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 connectionMessage = message,
                 notice = message,
                 pendingApproval = null,
+                pendingApprovalThreadId = null,
                 isTurnRunning = false,
                 activeTurnId = null,
                 reviewThreadId = null,
@@ -4214,9 +5044,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppBackgrounded() {
         appInForeground = false
+        backgroundedAtMs = SystemClock.elapsedRealtime()
+        selectedThreadRefreshJob?.cancel()
+        selectedThreadRefreshJob = null
+        selectedThreadSyncJob?.cancel()
+        selectedThreadSyncJob = null
         val state = _state.value
         if (state.connectionStatus == ConnectionStatus.CONNECTED) {
             ConnectionKeepAliveService.start(getApplication())
+        }
+        backgroundThreadReleaseJob?.cancel()
+        backgroundThreadReleaseJob = null
+        val releaseThreadId = state.selectedThreadId
+        val releaseConnectionId = state.activeConnection?.id
+        val client = rpc
+        if (releaseThreadId != null &&
+            releaseConnectionId != null &&
+            client != null &&
+            state.connectionStatus == ConnectionStatus.CONNECTED &&
+            state.remoteContinuationAvailable
+        ) {
+            backgroundThreadReleaseJob = viewModelScope.launch {
+                delay(BACKGROUND_THREAD_RELEASE_DELAY_MS)
+                if (appInForeground) return@launch
+                val current = _state.value
+                if (current.selectedThreadId != releaseThreadId ||
+                    current.activeConnection?.id != releaseConnectionId
+                ) {
+                    return@launch
+                }
+                releasedThreadSubscriptionId = releaseThreadId
+                runCatching { client.unsubscribeThread(releaseThreadId) }
+                    .onFailure { Log.w("CodexRemote", "Unable to release thread subscription", it) }
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { persistCurrentConversation() }
@@ -4224,13 +5084,50 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppResumed() {
+        backgroundThreadReleaseJob?.cancel()
+        backgroundThreadReleaseJob = null
         appInForeground = true
+        val backgroundDurationMs = backgroundedAtMs?.let {
+            SystemClock.elapsedRealtime() - it
+        } ?: 0L
+        backgroundedAtMs = null
         _state.value.selectedThreadId?.let(notifier::clearThread)
         if (!handledInitialResume) {
             handledInitialResume = true
             return
         }
         val state = _state.value
+        if (state.connectionStatus == ConnectionStatus.CONNECTED) {
+            startSelectedThreadSync()
+        }
+        val releasedThreadId = releasedThreadSubscriptionId
+        val shouldRefreshConversation =
+            releasedThreadId != null || backgroundDurationMs >= BACKGROUND_REFRESH_THRESHOLD_MS
+        if (shouldRefreshConversation) {
+            _state.update {
+                it.copy(conversationScrollRequestId = it.conversationScrollRequestId + 1)
+            }
+        }
+        val refreshThreadId = releasedThreadId ?: state.selectedThreadId
+        if (shouldRefreshConversation &&
+            refreshThreadId != null &&
+            state.selectedThreadId == refreshThreadId &&
+            state.connectionStatus == ConnectionStatus.CONNECTED &&
+            !state.isRestoringLastConnection &&
+            !state.showConnections &&
+            !state.showSettings &&
+            !state.showOnboarding
+        ) {
+            releasedThreadSubscriptionId = null
+            val thread = state.threads.firstOrNull { it.id == refreshThreadId }
+            if (thread != null) {
+                selectThread(thread)
+                return
+            }
+        }
+        if (releasedThreadId != null) {
+            releasedThreadSubscriptionId = null
+        }
         if (state.connectionStatus != ConnectionStatus.ERROR ||
             state.activeConnection == null ||
             state.isRestoringLastConnection ||
@@ -4336,6 +5233,13 @@ private const val ACCOUNT_MODEL_CACHE_MS = 10L * 60L * 1000L
 private const val COMPOSER_CATALOG_CACHE_MS = 10L * 60L * 1000L
 private const val THREAD_LOCK_NOTICE_PREFIX = "会话正被另一个客户端占用，正在等待释放"
 private val THREAD_LOCK_RETRY_DELAYS_MS = longArrayOf(3_000L, 5_000L, 8_000L, 10_000L)
+private const val BACKGROUND_THREAD_RELEASE_DELAY_MS = 15_000L
+private const val BACKGROUND_REFRESH_THRESHOLD_MS = 2_000L
+private const val TURN_SYNC_TIMEOUT_MS = 15_000L
+private const val REMOTE_THREAD_REFRESH_DEBOUNCE_MS = 600L
+private const val REMOTE_THREAD_REFRESH_COOLDOWN_MS = 2_500L
+private const val SELECTED_THREAD_SYNC_INTERVAL_MS = 4_000L
+private const val SELECTED_THREAD_SYNC_TIMEOUT_MS = 15_000L
 
 internal fun pruneCacheDirectory(root: File, cutoffMillis: Long) {
     if (!root.isDirectory) return
@@ -4434,6 +5338,61 @@ private data class ReconnectRestore(
     val timeline: List<TimelineItem> = emptyList(),
     val timelineThreadId: String? = thread?.id,
 )
+
+internal fun AppUiState.stashSelectedThreadRuntime(): AppUiState {
+    val threadId = selectedThreadId ?: return this
+    if (!isTurnRunning && pendingApproval == null) return this
+    val snapshot = BackgroundThreadState(
+        threadId = threadId,
+        timeline = if (timelineThreadId == threadId) timeline.takeLast(MAX_BACKGROUND_TIMELINE_ITEMS) else emptyList(),
+        isTurnRunning = isTurnRunning,
+        activeTurnId = activeTurnId,
+        pendingApproval = pendingApproval,
+        tokenUsage = threadTokenUsage,
+        phase = if (pendingApproval != null) {
+            ThreadActivityPhase.APPROVAL
+        } else {
+            ThreadActivityPhase.RUNNING
+        },
+        unread = false,
+        error = backgroundThreads[threadId]?.error,
+        updatedAtMs = System.currentTimeMillis(),
+    )
+    val next = LinkedHashMap(backgroundThreads)
+    next.remove(threadId)
+    next[threadId] = snapshot
+    while (next.size > MAX_BACKGROUND_THREADS) {
+        next.remove(next.keys.first())
+    }
+    return copy(backgroundThreads = next)
+}
+
+private const val MAX_BACKGROUND_THREADS = 4
+private const val MAX_BACKGROUND_TIMELINE_ITEMS = 240
+
+internal class SessionApprovalOverrides {
+    private val approvedKeys = mutableSetOf<String>()
+
+    fun remember(threadId: String, kind: ApprovalKind) {
+        if (kind.isSessionScopedApproval()) {
+            approvedKeys += key(threadId, kind)
+        }
+    }
+
+    fun shouldAutoApprove(threadId: String?, kind: ApprovalKind): Boolean =
+        threadId != null &&
+            kind.isSessionScopedApproval() &&
+            key(threadId, kind) in approvedKeys
+
+    fun clear() {
+        approvedKeys.clear()
+    }
+
+    private fun key(threadId: String, kind: ApprovalKind): String = "$threadId:${kind.name}"
+
+    private fun ApprovalKind.isSessionScopedApproval(): Boolean =
+        this == ApprovalKind.COMMAND || this == ApprovalKind.FILE_CHANGE
+}
 
 internal fun AppUiState.acceptsThreadEvent(threadId: String?): Boolean =
     threadId != null && (threadId == selectedThreadId || threadId == reviewThreadId)

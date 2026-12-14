@@ -25,6 +25,7 @@ import androidx.compose.foundation.Image as ComposeImage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
@@ -150,6 +151,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -211,6 +213,7 @@ import com.codex.remote.domain.RemoteThreadTokenUsage
 import com.codex.remote.domain.RemoteThread
 import com.codex.remote.domain.ReviewTargetKind
 import com.codex.remote.domain.SavedConnection
+import com.codex.remote.domain.ThreadActivityPhase
 import com.codex.remote.domain.TimelineItem
 import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoal
@@ -220,6 +223,8 @@ import com.codex.remote.domain.composerFileToken
 import com.codex.remote.domain.findComposerTrigger
 import com.codex.remote.domain.isDataSaverActive
 import com.codex.remote.domain.shouldAutoFetchRemoteImages
+import com.codex.remote.domain.threadActivityFor
+import com.codex.remote.domain.threadIsUnread
 import com.codex.remote.domain.remoteFileReferences
 import com.codex.remote.domain.remoteHomePath
 import com.codex.remote.domain.remoteImageReferences
@@ -227,7 +232,9 @@ import com.codex.remote.domain.replaceComposerTrigger
 import com.codex.remote.domain.rewriteRemoteImageSources
 import com.codex.remote.ui.layout.hasPermanentSidebar
 import com.codex.remote.ui.layout.ResponsiveLayoutMode
+import com.codex.remote.ui.layout.clampPadDockWidthDp
 import com.codex.remote.ui.layout.responsiveLayoutMode
+import com.codex.remote.ui.layout.maxPadDockWidthDp
 import com.codex.remote.ui.layout.sidebarWidth
 import com.codex.remote.ui.theme.LocalConversationFontScale
 import com.codex.remote.ui.theme.CodexRadius
@@ -345,7 +352,7 @@ fun WorkspaceScreen(
     onCommitChanges: (String) -> Unit = {},
     onInboundShareConsumed: (String) -> Unit = {},
     onDiscardPendingSubmission: () -> Unit = {},
-    padDock: (@Composable (AppUiState) -> Unit)? = null,
+    padDock: (@Composable (AppUiState, () -> Unit) -> Unit)? = null,
 ) {
     val drawerState = androidx.compose.material3.rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -354,6 +361,9 @@ fun WorkspaceScreen(
     var archiveTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     var showArchivedTasks by rememberSaveable { mutableStateOf(false) }
     var deleteArchivedTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var padDockVisible by rememberSaveable { mutableStateOf(true) }
+    var padDockWidthDp by rememberSaveable { mutableStateOf(320f) }
+    val padDockStateHolder = rememberSaveableStateHolder()
     val renameTarget = renameTargetId?.let { id ->
         state.threads.firstOrNull { it.id == id }
     }
@@ -374,6 +384,7 @@ fun WorkspaceScreen(
     }
 
     val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val hideComposerIme = {
         focusManager.clearFocus(force = true)
@@ -391,6 +402,8 @@ fun WorkspaceScreen(
         val showPadDock = layoutMode == ResponsiveLayoutMode.EXPANDED &&
             maxWidth >= 1100.dp &&
             padDock != null
+        val maxPadDockWidthDp = maxPadDockWidthDp(maxWidth.value, layoutMode.sidebarWidth.value)
+        val padDockWidth = clampPadDockWidthDp(padDockWidthDp, maxPadDockWidthDp).dp
         if (layoutMode.hasPermanentSidebar) {
             Row(Modifier.fillMaxSize()) {
                 ProvideFontScale(
@@ -478,9 +491,56 @@ fun WorkspaceScreen(
                     modifier = Modifier.weight(1f),
                 )
                 if (showPadDock) {
-                    HorizontalDivider(Modifier.fillMaxHeight().width(1.dp))
-                    Box(Modifier.width(320.dp).fillMaxHeight()) {
-                        padDock(state)
+                    if (padDockVisible) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(12.dp)
+                                .pointerInput(maxPadDockWidthDp) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        padDockWidthDp = clampPadDockWidthDp(
+                                            requestedWidthDp = padDockWidthDp - dragAmount.x / density.density,
+                                            maxWidthDp = maxPadDockWidthDp,
+                                        )
+                                    }
+                                }
+                                .semantics { contentDescription = "拖动调整右侧栏宽度" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(2.dp)
+                                    .height(72.dp)
+                                    .background(
+                                        MaterialTheme.colorScheme.outlineVariant,
+                                        RoundedCornerShape(1.dp),
+                                    ),
+                            )
+                        }
+                        Box(Modifier.width(padDockWidth).fillMaxHeight()) {
+                            padDockStateHolder.SaveableStateProvider("pad-dock") {
+                                padDock(state) { padDockVisible = false }
+                            }
+                        }
+                    } else {
+                        HorizontalDivider(Modifier.fillMaxHeight().width(1.dp))
+                        Surface(
+                            modifier = Modifier.width(42.dp).fillMaxHeight(),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize().padding(top = 82.dp),
+                                contentAlignment = Alignment.TopCenter,
+                            ) {
+                                IconButton(onClick = { padDockVisible = true }) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.ArrowBack,
+                                        contentDescription = "展开 Pad 工作台",
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -749,6 +809,13 @@ private fun WorkspaceSidebar(
                         onArchive = { onArchiveThread(thread) },
                         isPinned = thread.id in state.pinnedThreadIds,
                         onSetPinned = { onSetThreadPinned(thread, it) },
+                        activityPhase = state.threadActivityFor(thread.id)
+                            ?: thread.status.takeIf {
+                                thread.id != state.selectedThreadId &&
+                                    it.contains("active", true)
+                            }
+                                ?.let { ThreadActivityPhase.RUNNING },
+                        unread = state.threadIsUnread(thread.id),
                     )
                 }
             }
@@ -763,6 +830,13 @@ private fun WorkspaceSidebar(
                         onArchive = { onArchiveThread(thread) },
                         isPinned = thread.id in state.pinnedThreadIds,
                         onSetPinned = { onSetThreadPinned(thread, it) },
+                        activityPhase = state.threadActivityFor(thread.id)
+                            ?: thread.status.takeIf {
+                                thread.id != state.selectedThreadId &&
+                                    it.contains("active", true)
+                            }
+                                ?.let { ThreadActivityPhase.RUNNING },
+                        unread = state.threadIsUnread(thread.id),
                     )
                 }
             }
@@ -859,6 +933,8 @@ private fun ThreadSidebarRow(
     thread: RemoteThread,
     selected: Boolean,
     isPinned: Boolean,
+    activityPhase: ThreadActivityPhase?,
+    unread: Boolean,
     onSelect: () -> Unit,
     onRename: () -> Unit,
     onArchive: () -> Unit,
@@ -888,6 +964,10 @@ private fun ThreadSidebarRow(
                 maxLines = 1,
             )
         }
+        if (activityPhase != null) {
+            ThreadActivityBadge(activityPhase, unread)
+            Spacer(Modifier.width(5.dp))
+        }
         if (isPinned) {
             Icon(
                 Icons.Outlined.PushPin,
@@ -896,9 +976,6 @@ private fun ThreadSidebarRow(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.width(4.dp))
-        }
-        if (thread.status.contains("active", true)) {
-            Box(Modifier.size(6.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondary))
         }
         Box {
             IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(34.dp)) {
@@ -922,6 +999,28 @@ private fun ThreadSidebarRow(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun ThreadActivityBadge(phase: ThreadActivityPhase, unread: Boolean) {
+    val (label, color) = when (phase) {
+        ThreadActivityPhase.RUNNING -> "运行中" to MaterialTheme.colorScheme.primary
+        ThreadActivityPhase.APPROVAL -> "待审批" to MaterialTheme.colorScheme.tertiary
+        ThreadActivityPhase.COMPLETED -> "已完成" to MaterialTheme.colorScheme.primary
+        ThreadActivityPhase.FAILED -> "失败" to MaterialTheme.colorScheme.error
+    }
+    Surface(
+        color = color.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(5.dp),
+    ) {
+        Text(
+            if (unread && phase == ThreadActivityPhase.COMPLETED) "$label · 未读" else label,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1124,6 +1223,9 @@ private fun WorkspaceContent(
             onDismissNotice()
         }
     }
+    val currentSnackbar = snackbarHostState.currentSnackbarData
+    val contentFocusManager = LocalFocusManager.current
+    val contentKeyboardController = LocalSoftwareKeyboardController.current
     LaunchedEffect(state.threadGoal?.objective, state.isGoalLoading, state.goalError) {
         val pending = pendingGoalObjective ?: return@LaunchedEffect
         if (!state.isGoalLoading && state.goalError == null && state.threadGoal?.objective == pending) {
@@ -1133,7 +1235,13 @@ private fun WorkspaceContent(
     }
     CompositionLocalProvider(LocalRemoteAssetUiContext provides remoteAssetUi) {
         Scaffold(
-        modifier = modifier,
+        modifier = modifier.pointerInput(currentSnackbar) {
+            detectTapGestures(onTap = {
+                currentSnackbar?.dismiss()
+                contentFocusManager.clearFocus(force = true)
+                contentKeyboardController?.hide()
+            })
+        },
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -1890,6 +1998,9 @@ private fun Conversation(
     }
     var pendingHistoryAnchor by remember(conversationKey) { mutableStateOf<HistoryScrollAnchor?>(null) }
     var programmaticScroll by remember(conversationKey) { mutableStateOf(false) }
+    var handledScrollRequestId by rememberSaveable(conversationKey) {
+        mutableStateOf(state.conversationScrollRequestId)
+    }
     val historyHeaderVisible = state.hasOlderHistory ||
         state.isOlderHistoryLoading ||
         state.olderHistoryError != null
@@ -2094,6 +2205,33 @@ private fun Conversation(
         programmaticScroll = true
         try {
             listState.scrollToAbsoluteBottom(leadingItems + presentationTimeline.size + workingItems)
+        } finally {
+            programmaticScroll = false
+        }
+    }
+    LaunchedEffect(
+        state.conversationScrollRequestId,
+        presentationTimeline.lastOrNull()?.item?.id,
+    ) {
+        val requestId = state.conversationScrollRequestId
+        if (requestId <= handledScrollRequestId || presentationTimeline.isEmpty()) {
+            return@LaunchedEffect
+        }
+        val leadingItems = if (historyHeaderVisible) 1 else 0
+        val workingItems = if (
+            state.isTurnRunning &&
+            presentationTimeline.lastOrNull()?.item?.kind != TimelineKind.AGENT
+        ) {
+            1
+        } else {
+            0
+        }
+        programmaticScroll = true
+        try {
+            listState.scrollToAbsoluteBottom(leadingItems + presentationTimeline.size + workingItems)
+            onFollowLatestChange(true)
+            onConversationPositioned()
+            handledScrollRequestId = requestId
         } finally {
             programmaticScroll = false
         }
@@ -6191,6 +6329,13 @@ private fun ApprovalDialog(
                         SelectionContainer {
                             Text(approval.detail, Modifier.fillMaxWidth().padding(10.dp), style = MonoText)
                         }
+                    }
+                    if (approval.kind == ApprovalKind.COMMAND || approval.kind == ApprovalKind.FILE_CHANGE) {
+                        Text(
+                            "选择“本会话内允许”后，本会话后续同类请求会自动批准。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }

@@ -613,6 +613,9 @@ class CodexRpcClient(
         request("thread/delete", threadMutationParams(threadId))
     }
 
+    suspend fun unsubscribeThread(threadId: String): String? =
+        request("thread/unsubscribe", threadUnsubscribeParams(threadId)).string("status")
+
     suspend fun compactThread(threadId: String) {
         request("thread/compact/start", buildJsonObject { put("threadId", threadId) })
     }
@@ -885,10 +888,19 @@ class CodexRpcClient(
         approvalPolicy: String,
         approvalsReviewer: String,
         permissionProfile: String?,
+        ephemeral: Boolean = false,
     ): StartedRemoteThread {
         val result = request(
             "thread/start",
-            threadStartParams(cwd, model, serviceTier, approvalPolicy, approvalsReviewer, permissionProfile),
+            threadStartParams(
+                cwd = cwd,
+                model = model,
+                serviceTier = serviceTier,
+                approvalPolicy = approvalPolicy,
+                approvalsReviewer = approvalsReviewer,
+                permissionProfile = permissionProfile,
+                ephemeral = ephemeral,
+            ),
         )
         return StartedRemoteThread(
             id = result.obj("thread")?.string("id") ?: throw RpcException("thread/start 未返回 thread.id"),
@@ -897,6 +909,65 @@ class CodexRpcClient(
             serviceTier = result.string("serviceTier") ?: serviceTier,
             cwd = result.string("cwd") ?: cwd,
         )
+    }
+
+    suspend fun startEphemeralSideChat(
+        parentThreadId: String?,
+        cwd: String,
+        model: String?,
+        serviceTier: String?,
+        approvalPolicy: String,
+        approvalsReviewer: String,
+        permissionProfile: String?,
+    ): String {
+        if (!parentThreadId.isNullOrBlank()) {
+            val inheritedFork = runCatching {
+                request(
+                    "thread/fork",
+                    threadForkParams(
+                        threadId = parentThreadId,
+                        cwd = cwd,
+                        model = model,
+                        serviceTier = serviceTier,
+                        approvalPolicy = approvalPolicy,
+                        approvalsReviewer = approvalsReviewer,
+                        permissionProfile = permissionProfile,
+                        ephemeral = true,
+                        excludeTurns = true,
+                        experimentalPredictionMode = true,
+                    ),
+                )
+            }.getOrNull()
+            inheritedFork?.obj("thread")?.string("id")?.let { return it }
+
+            val regularFork = runCatching {
+                request(
+                    "thread/fork",
+                    threadForkParams(
+                        threadId = parentThreadId,
+                        cwd = cwd,
+                        model = model,
+                        serviceTier = serviceTier,
+                        approvalPolicy = approvalPolicy,
+                        approvalsReviewer = approvalsReviewer,
+                        permissionProfile = permissionProfile,
+                        ephemeral = true,
+                        excludeTurns = true,
+                    ),
+                )
+            }.getOrNull()
+            regularFork?.obj("thread")?.string("id")?.let { return it }
+        }
+
+        return startThread(
+            cwd = cwd,
+            model = model,
+            serviceTier = serviceTier,
+            approvalPolicy = approvalPolicy,
+            approvalsReviewer = approvalsReviewer,
+            permissionProfile = permissionProfile,
+            ephemeral = true,
+        ).id
     }
 
     suspend fun resumeThread(
@@ -1011,6 +1082,28 @@ class CodexRpcClient(
         )
     }
 
+    suspend fun readThread(threadId: String): RemoteThread? {
+        val result = request("thread/read", buildJsonObject {
+            put("threadId", threadId)
+            put("includeTurns", false)
+        })
+        return result.obj("thread")?.let(::parseThread)
+    }
+
+    suspend fun loadLatestThreadTail(
+        threadId: String,
+        turnCount: Int = LATEST_THREAD_TAIL_TURNS,
+        itemsView: String = "full",
+    ): List<TimelineItem> {
+        val result = request("thread/turns/list", buildJsonObject {
+            put("threadId", threadId)
+            put("limit", turnCount.coerceAtLeast(1))
+            put("sortDirection", "desc")
+            put("itemsView", itemsView)
+        })
+        return parseTurnsTimeline(result.array("data"))
+    }
+
     suspend fun startTurn(
         threadId: String,
         text: String,
@@ -1091,7 +1184,9 @@ class CodexRpcClient(
                 )
                 put("scope", if (decision == "acceptForSession") "session" else "turn")
             }
-            else -> buildJsonObject { put("decision", decision) }
+            ApprovalKind.COMMAND, ApprovalKind.FILE_CHANGE ->
+                approvalDecisionResult(request.rawMethod, decision)
+            ApprovalKind.UNKNOWN -> buildJsonObject { put("decision", decision) }
         }
         respond(request.requestIdValue ?: JsonPrimitive(request.requestId), result)
     }
@@ -1251,7 +1346,7 @@ class CodexRpcClient(
             }
             "account/updated" -> _events.emit(AppServerEvent.AccountChanged)
             "thread/started", "thread/status/changed", "thread/archived", "thread/deleted", "thread/closed",
-            "thread/name/updated", "thread/unarchived" ->
+            "thread/name/updated", "thread/unarchived", "thread/readState/changed" ->
                 _events.emit(AppServerEvent.ThreadsChanged)
             "skills/changed" -> _events.emit(AppServerEvent.SkillsChanged)
             "thread/goal/updated" -> {
@@ -1426,6 +1521,30 @@ class CodexRpcClient(
                 put("result", result)
             }
 
+        internal fun approvalDecisionResult(method: String, decision: String): JsonObject {
+            val legacyMethod = method == "execCommandApproval" || method == "applyPatchApproval"
+            if (!legacyMethod) {
+                return buildJsonObject { put("decision", decision) }
+            }
+            return buildJsonObject {
+                when (decision) {
+                    "accept" -> put("decision", "approved")
+                    "acceptForSession" -> put("decision", "approved_for_session")
+                    "decline" -> put(
+                        "decision",
+                        buildJsonObject {
+                            put(
+                                "denied",
+                                buildJsonObject { put("rejection", "rejected by user") },
+                            )
+                        },
+                    )
+                    "cancel" -> put("decision", "abort")
+                    else -> put("decision", decision)
+                }
+            }
+        }
+
         internal fun initializeParams(): JsonObject = buildJsonObject {
             put("clientInfo", buildJsonObject {
                 put("name", "codex_remote_android")
@@ -1514,6 +1633,7 @@ class CodexRpcClient(
             approvalPolicy: String,
             approvalsReviewer: String = "user",
             permissionProfile: String? = null,
+            ephemeral: Boolean = false,
         ): JsonObject = buildJsonObject {
             put("cwd", cwd)
             put("approvalPolicy", approvalPolicy)
@@ -1524,6 +1644,7 @@ class CodexRpcClient(
             else put("permissions", permissionProfile)
             if (!model.isNullOrBlank()) put("model", model)
             if (!serviceTier.isNullOrBlank()) put("serviceTier", serviceTier)
+            if (ephemeral) put("ephemeral", true)
         }
 
         internal fun threadSetNameParams(threadId: String, name: String): JsonObject = buildJsonObject {
@@ -1536,6 +1657,10 @@ class CodexRpcClient(
         }
 
         internal fun threadMutationParams(threadId: String): JsonObject = buildJsonObject {
+            put("threadId", threadId)
+        }
+
+        internal fun threadUnsubscribeParams(threadId: String): JsonObject = buildJsonObject {
             put("threadId", threadId)
         }
 
@@ -1579,6 +1704,9 @@ class CodexRpcClient(
             approvalPolicy: String,
             approvalsReviewer: String = "user",
             permissionProfile: String? = null,
+            ephemeral: Boolean = false,
+            excludeTurns: Boolean = false,
+            experimentalPredictionMode: Boolean = false,
         ): JsonObject = buildJsonObject {
             put("threadId", threadId)
             if (cwd.isNotBlank()) put("cwd", cwd)
@@ -1590,7 +1718,9 @@ class CodexRpcClient(
                 put("sandbox", if (approvalPolicy == "never") "danger-full-access" else "workspace-write")
             }
             else put("permissions", permissionProfile)
-            put("ephemeral", false)
+            put("ephemeral", ephemeral)
+            if (excludeTurns) put("excludeTurns", true)
+            if (experimentalPredictionMode) put("experimentalPredictionMode", true)
         }
 
         internal fun reviewStartParams(
@@ -2191,6 +2321,7 @@ private const val THREAD_PAGE_SIZE = 100
 private const val MODEL_PAGE_SIZE = 100
 private const val MCP_STATUS_PAGE_SIZE = 100
 private const val PERMISSION_PROFILE_PAGE_SIZE = 100
+private const val LATEST_THREAD_TAIL_TURNS = 3
 internal const val THREAD_HISTORY_PAGE_SIZE = 5
 
 internal fun selectOlderHistoryCursor(

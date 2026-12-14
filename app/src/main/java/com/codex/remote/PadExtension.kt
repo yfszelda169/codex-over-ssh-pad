@@ -5,5 +5,9 @@ import com.codex.remote.domain.AppUiState
 
 interface PadExtension {
     @Composable
-    fun WorkspaceDock(viewModel: AppViewModel, state: AppUiState)
+    fun WorkspaceDock(
+        viewModel: AppViewModel,
+        state: AppUiState,
+        onCollapse: () -> Unit,
+    )
 }

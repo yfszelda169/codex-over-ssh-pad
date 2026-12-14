@@ -79,7 +79,7 @@ Desktop 多窗口没有当前可用的 app-server 或 Android 公共接口，不
 | 插件认证策略、详情、分享 | ✅ | ❌ | 尚未接入 |
 | Skills 启停、额外目录、详情 | ✅ | ❌ | 手机版使用已安装 Skills，但不管理 |
 | Hooks 管理 | ✅ | ❌ | 尚未接入 |
-| Side chat / 临时会话 | ✅ | ❌ | 手机版因屏幕尺寸不做，Pad 版后续考虑 |
+| Side chat / 临时会话 | ✅ | ◐ | Pad 工作台已接入 ephemeral 侧聊；手机版仍不显示 |
 | Memories 管理 | ✅ | ◐ | 手机版有远端功能开关，没有 Desktop 的查看和管理界面 |
 | Personality 选择 | ✅ | ❌ | 尚未接入 |
 | 自动审查拒绝快捷操作 | ✅ | ❌ | 尚未接入 |

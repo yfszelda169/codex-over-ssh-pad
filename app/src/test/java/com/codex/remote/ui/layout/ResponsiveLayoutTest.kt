@@ -24,4 +24,13 @@ class ResponsiveLayoutTest {
         assertEquals(252.dp, ResponsiveLayoutMode.MEDIUM.sidebarWidth)
         assertEquals(286.dp, ResponsiveLayoutMode.EXPANDED.sidebarWidth)
     }
+
+    @Test
+    fun padDockWidthKeepsConversationUsable() {
+        assertEquals(280f, maxPadDockWidthDp(availableWidthDp = 900f, sidebarWidthDp = 286f))
+        assertEquals(582f, maxPadDockWidthDp(availableWidthDp = 1280f, sidebarWidthDp = 286f))
+        assertEquals(280f, clampPadDockWidthDp(200f, maxWidthDp = 582f))
+        assertEquals(582f, clampPadDockWidthDp(800f, maxWidthDp = 582f))
+        assertEquals(420f, clampPadDockWidthDp(420f, maxWidthDp = 582f))
+    }
 }
