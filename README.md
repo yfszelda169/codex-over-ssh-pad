@@ -6,7 +6,7 @@ Pad 版是面向大屏和并行工作的独立安装包。平板负责查看、�
 
 [**中文**](README.md) | [English](README.en.md)
 
-> 当前版本：`0.6.7-pad`
+> 当前版本：`0.6.8-pad`
 >
 > 手机版仓库：[yfszelda169/codex-over-ssh](https://github.com/yfszelda169/codex-over-ssh)
 >
@@ -26,7 +26,7 @@ Pad 版是独立安装包，不会替换手机版：
 | --- | --- | --- |
 | 仓库 | `codex-over-ssh` | `codex-over-ssh-pad` |
 | applicationId | `com.codex.remote` | `com.codex.remote.pad` |
-| 当前版本 | `0.5.8` | `0.6.7-pad` |
+| 当前版本 | `0.5.8` | `0.6.8-pad` |
 | 定位 | 便携查看与审批 | 大屏并行工作台 |
 
 - 两个版本可以同时安装并连接同一台主机。

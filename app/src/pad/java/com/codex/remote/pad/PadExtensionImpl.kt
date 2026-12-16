@@ -31,11 +31,14 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Cable
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.Compress
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Stop
@@ -82,6 +85,8 @@ import com.codex.remote.domain.TimelineItem
 import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.parseUnifiedDiffLines
 import com.codex.remote.ui.screens.ChangesDialog
+import com.codex.remote.ui.screens.TimelinePresentationItem
+import com.codex.remote.ui.screens.buildConversationPresentation
 import com.codex.remote.ui.screens.permissionModeFor
 import com.codex.remote.ui.screens.stripTerminalControl
 
@@ -229,10 +234,13 @@ private fun SideChatPane(viewModel: AppViewModel, state: AppUiState) {
             input = ""
         }
     }
+    val presentation = remember(sideChat.timeline, sideChat.isTurnRunning, state.showThinkingProcess) {
+        buildConversationPresentation(sideChat.timeline, sideChat.isTurnRunning, state.showThinkingProcess)
+    }
 
-    LaunchedEffect(sideChat.timeline.size, sideChat.activeTurnId) {
-        if (sideChat.timeline.isNotEmpty()) {
-            listState.animateScrollToItem(sideChat.timeline.lastIndex)
+    LaunchedEffect(presentation.size, sideChat.activeTurnId, state.showThinkingProcess) {
+        if (presentation.isNotEmpty()) {
+            listState.animateScrollToItem(presentation.lastIndex)
         }
     }
 
@@ -283,8 +291,12 @@ private fun SideChatPane(viewModel: AppViewModel, state: AppUiState) {
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(sideChat.timeline, key = TimelineItem::id) { item ->
-                        SideChatMessage(item)
+                    items(presentation, key = { it.item.id }) { entry ->
+                        if (entry.processItems.isNotEmpty()) {
+                            SideChatProcessSummary(entry)
+                        } else {
+                            SideChatMessage(entry.item)
+                        }
                     }
                 }
             }
@@ -358,6 +370,57 @@ private fun SideChatPane(viewModel: AppViewModel, state: AppUiState) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun SideChatProcessSummary(presentation: TimelinePresentationItem) {
+    var expanded by remember(presentation.item.id, presentation.item.status) { mutableStateOf(false) }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (presentation.isActiveProcess) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        Icons.Outlined.Psychology,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    presentation.item.title,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Icon(
+                    if (expanded) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
+                    contentDescription = if (expanded) "收起处理过程" else "展开处理过程",
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (expanded) {
+                HorizontalDivider()
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    presentation.processItems.forEach { child ->
+                        SideChatMessage(child.item)
+                    }
+                }
+            }
         }
     }
 }

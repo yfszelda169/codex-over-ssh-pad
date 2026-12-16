@@ -114,6 +114,7 @@ fun CodexRemoteApp(
                 onSetDataSaverMode = viewModel::setDataSaverMode,
                 onSetSshKeepAliveSeconds = viewModel::setSshKeepAliveSeconds,
                 onSetNotificationsEnabled = viewModel::setNotificationsEnabled,
+                onSetShowThinkingProcess = viewModel::setShowThinkingProcess,
                 onSaveCustomDataSaverSettings = viewModel::saveCustomDataSaverSettings,
                 onSetPermissionMode = viewModel::setPermissionMode,
                 onSetAppLanguage = viewModel::setAppLanguage,
