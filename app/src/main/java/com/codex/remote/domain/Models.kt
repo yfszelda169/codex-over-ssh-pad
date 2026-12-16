@@ -509,6 +509,14 @@ data class TimelineItem(
     val isGoal: Boolean = false,
     val durationMs: Long? = null,
     val images: List<ComposerImageAttachment> = emptyList(),
+    val turnId: String? = null,
+)
+
+data class ComposerEditRequest(
+    val id: String,
+    val threadId: String,
+    val text: String,
+    val images: List<ComposerImageAttachment> = emptyList(),
 )
 
 @Serializable
@@ -590,6 +598,7 @@ data class AppUiState(
     val onboardingDraft: ConnectionDraft = ConnectionDraft(authType = AuthType.PRIVATE_KEY),
     val onboardingError: String? = null,
     val failedComposerSubmission: FailedComposerSubmission? = null,
+    val composerEditRequest: ComposerEditRequest? = null,
     val inboundComposerShare: InboundComposerShare? = null,
     val activeConnection: SavedConnection? = null,
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,

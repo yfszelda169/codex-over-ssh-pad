@@ -197,6 +197,8 @@ fun CodexRemoteApp(
             onCommitChanges = viewModel::commitChanges,
             onInboundShareConsumed = viewModel::consumeInboundShare,
             onDiscardPendingSubmission = viewModel::discardPendingComposerSubmission,
+            onEditUserMessage = viewModel::editUserMessage,
+            onComposerEditHandled = viewModel::clearComposerEditRequest,
             padDock = padDock,
         )
             }

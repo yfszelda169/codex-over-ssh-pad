@@ -6,7 +6,7 @@ The Pad edition is a separate tablet-focused build for larger layouts and parall
 
 [中文](README.md) | [**English**](README.en.md)
 
-> Current version: `0.6.8-pad`
+> Current version: `0.6.9-pad`
 >
 > Phone repository: [yfszelda169/codex-over-ssh](https://github.com/yfszelda169/codex-over-ssh)
 >
@@ -26,7 +26,7 @@ The Pad edition is an independent APK and does not replace the phone edition:
 | --- | --- | --- |
 | Repository | `codex-over-ssh` | `codex-over-ssh-pad` |
 | applicationId | `com.codex.remote` | `com.codex.remote.pad` |
-| Current version | `0.5.8` | `0.6.8-pad` |
+| Current version | `0.5.8` | `0.6.9-pad` |
 | Focus | Mobile viewing and approvals | Large-screen parallel workspace |
 
 - Both editions can be installed together and connect to the same host.
