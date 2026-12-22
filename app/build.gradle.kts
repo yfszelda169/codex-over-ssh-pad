@@ -72,8 +72,8 @@ android {
         create("pad") {
             dimension = "edition"
             applicationId = "com.codex.remote.pad"
-            versionCode = 70
-            versionName = "0.6.10-pad"
+            versionCode = 71
+            versionName = "0.6.11-pad"
             buildConfigField("boolean", "PAD_EDITION", "true")
         }
     }

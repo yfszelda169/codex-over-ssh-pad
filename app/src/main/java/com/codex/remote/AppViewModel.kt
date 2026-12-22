@@ -5706,6 +5706,7 @@ internal fun mergeRemoteThreads(
 ): List<RemoteThread> {
     val freshIds = fresh.mapTo(HashSet()) { it.id }
     return (fresh + existing.filterNot { it.id in freshIds })
+        .distinctBy { it.id }
         .sortedByDescending(RemoteThread::updatedAt)
 }
 
